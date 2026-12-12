@@ -1,0 +1,1244 @@
+#include <windows.h>
+#include <mmsystem.h>
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <vector>
+
+#pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "user32.lib")
+
+constexpr DWORD SAMPLE_RATE = 8000;
+constexpr DWORD BUFFER_SAMPLES = 2000;
+constexpr int NUM_BUFFERS = 2;
+constexpr DWORD PRE_EFFECT_DELAY_MS = 350;  // Cho 0.35 giay ke tu khi cua so hien len
+constexpr DWORD SCENE_DURATION_MS = 30000;  // 30 giay moi khuc
+constexpr DWORD ESC_HOLD_EXIT_MS = 1000;    // Giu ESC 1 giay de thoat
+constexpr int NUM_EFFECTS = 19;            // Tong 19 khuc (case 0 .. 18)
+
+constexpr const char* kAppTitle = "mvcqwerty.exe";
+constexpr int ID_BTN_ABORT = 2001;
+constexpr int ID_BTN_RETRY = 2002;
+constexpr int ID_BTN_IGNORE = 2003;
+
+std::atomic<bool> g_running{true};
+std::atomic<int> g_effectIndex{0};
+
+struct BouncingBall {
+    float x, y, vx, vy;
+    int radius;
+    float hue;
+};
+
+struct Vec3 {
+    float x, y, z;
+};
+
+// Kiem tra giu phim ESC lien tuc du 1 giay hay chua
+bool updateEscHoldExit(DWORD& escHoldStart) {
+    if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) {
+        DWORD now = GetTickCount();
+        if (escHoldStart == 0) {
+            escHoldStart = now;
+        } else if ((now - escHoldStart) >= ESC_HOLD_EXIT_MS) {
+            g_running = false;
+            return true;
+        }
+    } else {
+        escHoldStart = 0;
+    }
+    return false;
+}
+
+// Chuyen doi he mau HSV sang COLORREF cho GDI
+COLORREF hsvToColorRef(float hDeg, float s, float v) {
+    float c = v * s;
+    float hp = fmodf(hDeg / 60.0f, 6.0f);
+    if (hp < 0.0f) hp += 6.0f;
+    float x = c * (1.0f - fabsf(fmodf(hp, 2.0f) - 1.0f));
+    float m = v - c;
+
+    float r = 0.0f, g = 0.0f, b = 0.0f;
+    if (hp < 1.0f)      { r = c; g = x; }
+    else if (hp < 2.0f) { r = x; g = c; }
+    else if (hp < 3.0f) { g = c; b = x; }
+    else if (hp < 4.0f) { g = x; b = c; }
+    else if (hp < 5.0f) { r = x; b = c; }
+    else                { r = c; b = x; }
+
+    BYTE rb = static_cast<BYTE>((r + m) * 255.0f);
+    BYTE gb = static_cast<BYTE>((g + m) * 255.0f);
+    BYTE bb = static_cast<BYTE>((b + m) * 255.0f);
+    return RGB(rb, gb, bb);
+}
+
+// Hieu ung ap dung cho TAT CA CAC KHUC: gon song ngang nhe + giat/nhan ban con tro chuot
+void drawGlobalWaveAndCursorEffect(HDC hdc, HCURSOR hCursor, int w, int h, float& globalWavePhase, int& frameTick) {
+    globalWavePhase += 0.16f;
+    ++frameTick;
+
+    if ((frameTick % 2) == 0 && h > 110) {
+        int bandH = 96;
+        int bandY = static_cast<int>((sinf(globalWavePhase * 0.5f) * 0.5f + 0.5f) * (h - bandH));
+        int shiftX = static_cast<int>(sinf(globalWavePhase) * 7.0f);
+        BitBlt(hdc, shiftX, bandY, w, bandH, hdc, 0, bandY, SRCCOPY);
+    }
+
+    POINT cur = {};
+    if (GetCursorPos(&cur)) {
+        int jx = (rand() % 29) - 14;
+        int jy = (rand() % 29) - 14;
+        int nx = cur.x + jx;
+        int ny = cur.y + jy;
+
+        if (nx < 2) nx = 2;
+        if (nx > w - 3) nx = w - 3;
+        if (ny < 2) ny = 2;
+        if (ny > h - 3) ny = h - 3;
+
+        SetCursorPos(nx, ny);
+    }
+
+    if (hCursor) {
+        for (int i = 0; i < 5; ++i) {
+            int cx = rand() % (w > 32 ? w - 32 : 1);
+            int cy = rand() % (h > 32 ? h - 32 : 1);
+            DrawIcon(hdc, cx, cy, reinterpret_cast<HICON>(hCursor));
+        }
+    }
+}
+
+// Cap nhat vi tri va ve 1 qua bong nay quanh man hinh
+void updateAndDrawBall(HDC hdc, BouncingBall& b, int w, int h, float hueStep) {
+    b.x += b.vx;
+    b.y += b.vy;
+
+    if (b.x - b.radius < 0.0f) {
+        b.x = static_cast<float>(b.radius);
+        b.vx = -b.vx;
+    } else if (b.x + b.radius > static_cast<float>(w)) {
+        b.x = static_cast<float>(w - b.radius);
+        b.vx = -b.vx;
+    }
+
+    if (b.y - b.radius < 0.0f) {
+        b.y = static_cast<float>(b.radius);
+        b.vy = -b.vy;
+    } else if (b.y + b.radius > static_cast<float>(h)) {
+        b.y = static_cast<float>(h - b.radius);
+        b.vy = -b.vy;
+    }
+
+    b.hue += hueStep;
+    if (b.hue >= 360.0f) b.hue -= 360.0f;
+    if (b.hue < 0.0f) b.hue += 360.0f;
+
+    COLORREF col = hsvToColorRef(b.hue, 0.95f, 1.0f);
+    HBRUSH hBrush = CreateSolidBrush(col);
+    HGDIOBJ oldBrush = SelectObject(hdc, hBrush);
+    HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(NULL_PEN));
+
+    Ellipse(
+        hdc,
+        static_cast<int>(b.x) - b.radius,
+        static_cast<int>(b.y) - b.radius,
+        static_cast<int>(b.x) + b.radius,
+        static_cast<int>(b.y) + b.radius
+    );
+
+    SelectObject(hdc, oldPen);
+    SelectObject(hdc, oldBrush);
+    DeleteObject(hBrush);
+}
+
+// Khuc 3: Keo gian / don khoi mau ngang va doc kieu block smear
+void drawBlockSmearEffect(HDC hdc, int w, int h) {
+    for (int i = 0; i < 2; ++i) {
+        int bx = rand() % (w > 120 ? w - 120 : 1);
+        int by = rand() % (h > 120 ? h - 120 : 1);
+        int bw = 36 + (rand() % 90);
+        int bh = 28 + (rand() % 80);
+
+        COLORREF col = hsvToColorRef(static_cast<float>(rand() % 360), 0.95f, 1.0f);
+        HBRUSH hBrush = CreateSolidBrush(col);
+        HGDIOBJ oldBrush = SelectObject(hdc, hBrush);
+        HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(NULL_PEN));
+        Rectangle(hdc, bx, by, bx + bw, by + bh);
+        SelectObject(hdc, oldPen);
+        SelectObject(hdc, oldBrush);
+        DeleteObject(hBrush);
+
+        int stretchW = bw + 40 + (rand() % 140);
+        StretchBlt(hdc, bx, by, stretchW, bh, hdc, bx, by, bw, bh, SRCCOPY);
+    }
+}
+
+// Ve khoi lap phuong 3D khung day mau do + cac nut dinh tron do
+void drawRedWireframeCube(HDC hdc, int centerX, int centerY, float size, float ax, float ay, float az) {
+    static const Vec3 baseVerts[8] = {
+        {-1.0f, -1.0f, -1.0f}, { 1.0f, -1.0f, -1.0f},
+        { 1.0f,  1.0f, -1.0f}, {-1.0f,  1.0f, -1.0f},
+        {-1.0f, -1.0f,  1.0f}, { 1.0f, -1.0f,  1.0f},
+        { 1.0f,  1.0f,  1.0f}, {-1.0f,  1.0f,  1.0f}
+    };
+
+    static const int edges[12][2] = {
+        {0, 1}, {1, 2}, {2, 3}, {3, 0},
+        {4, 5}, {5, 6}, {6, 7}, {7, 4},
+        {0, 4}, {1, 5}, {2, 6}, {3, 7}
+    };
+
+    float cx = cosf(ax), sx = sinf(ax);
+    float cy = cosf(ay), sy = sinf(ay);
+    float cz = cosf(az), sz = sinf(az);
+
+    POINT proj[8];
+    for (int i = 0; i < 8; ++i) {
+        float x = baseVerts[i].x;
+        float y = baseVerts[i].y;
+        float z = baseVerts[i].z;
+
+        float y1 = y * cx - z * sx;
+        float z1 = y * sx + z * cx;
+        float x1 = x;
+
+        float x2 = x1 * cy + z1 * sy;
+        float z2 = -x1 * sy + z1 * cy;
+        float y2 = y1;
+
+        float x3 = x2 * cz - y2 * sz;
+        float y3 = x2 * sz + y2 * cz;
+
+        float fov = 4.2f;
+        float scale = (size * fov) / (fov + z2);
+
+        proj[i].x = centerX + static_cast<int>(x3 * scale);
+        proj[i].y = centerY + static_cast<int>(y3 * scale);
+    }
+
+    HPEN hRedPen = CreatePen(PS_SOLID, 6, RGB(255, 0, 0));
+    HBRUSH hRedBrush = CreateSolidBrush(RGB(255, 0, 0));
+    HGDIOBJ oldPen = SelectObject(hdc, hRedPen);
+    HGDIOBJ oldBrush = SelectObject(hdc, hRedBrush);
+
+    for (int e = 0; e < 12; ++e) {
+        MoveToEx(hdc, proj[edges[e][0]].x, proj[edges[e][0]].y, nullptr);
+        LineTo(hdc, proj[edges[e][1]].x, proj[edges[e][1]].y);
+    }
+
+    int nodeR = 11;
+    for (int i = 0; i < 8; ++i) {
+        Ellipse(hdc, proj[i].x - nodeR, proj[i].y - nodeR, proj[i].x + nodeR, proj[i].y + nodeR);
+    }
+
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+    DeleteObject(hRedBrush);
+    DeleteObject(hRedPen);
+}
+
+// Khuc 7: Cac da giac dong tam + nhieu ngang nhe
+void drawConcentricPolygonsScene(HDC hdc, int w, int h, float& rotAngle) {
+    rotAngle += 0.045f;
+    int sidesList[] = { 3, 4, 5, 6 };
+    int sides = sidesList[rand() % 4];
+
+    int cx = (w > 240) ? (120 + rand() % (w - 240)) : (w / 2);
+    int cy = (h > 240) ? (120 + rand() % (h - 240)) : (h / 2);
+
+    for (int ring = 1; ring <= 4; ++ring) {
+        float radius = static_cast<float>(ring * 26);
+        POINT pts[6];
+        for (int i = 0; i < sides; ++i) {
+            float a = rotAngle + (2.0f * 3.14159265f * i) / static_cast<float>(sides);
+            pts[i].x = cx + static_cast<LONG>(cosf(a) * radius);
+            pts[i].y = cy + static_cast<LONG>(sinf(a) * radius);
+        }
+
+        COLORREF col = hsvToColorRef(static_cast<float>((ring * 55 + rand() % 40) % 360), 0.9f, 1.0f);
+        HPEN hPen = CreatePen(PS_SOLID, 5, col);
+        HGDIOBJ oldPen = SelectObject(hdc, hPen);
+        HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+
+        Polygon(hdc, pts, sides);
+
+        SelectObject(hdc, oldBrush);
+        SelectObject(hdc, oldPen);
+        DeleteObject(hPen);
+    }
+
+    int bandY = rand() % (h > 40 ? h - 40 : 1);
+    int shiftX = (rand() % 25) - 12;
+    BitBlt(hdc, shiftX, bandY, w, 24, hdc, 0, bandY, SRCCOPY);
+}
+
+// Khuc 8: Cac vong cung / dai mau uon song quet ngang man hinh
+void drawWaveBandsScene(HDC hdc, int w, int h, float& wavePhase) {
+    wavePhase += 0.25f;
+    int cx = w / 2 + static_cast<int>(sinf(wavePhase * 0.4f) * (w / 4));
+    int cy = h / 2;
+
+    for (int r = 70; r < (w > h ? w : h); r += 80) {
+        float hue = fmodf(static_cast<float>(r) * 0.5f + wavePhase * 25.0f, 360.0f);
+        HPEN hPen = CreatePen(PS_SOLID, 16, hsvToColorRef(hue, 0.95f, 1.0f));
+        HGDIOBJ oldPen = SelectObject(hdc, hPen);
+        HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+
+        Arc(hdc, cx - r, cy - r, cx + r, cy + r, cx, cy - r, cx, cy + r);
+
+        SelectObject(hdc, oldBrush);
+        SelectObject(hdc, oldPen);
+        DeleteObject(hPen);
+    }
+
+    int sliceY = rand() % (h > 30 ? h - 30 : 1);
+    BitBlt(hdc, (rand() % 17) - 8, sliceY, w, 18, hdc, 0, sliceY, SRCCOPY);
+}
+
+// Khuc 9: Cum hat cau xoay + dai mau cau vong chuyen sac nhe
+void drawSphereClusterScene(HDC hdc, int w, int h, float& sphereAngle, float& bgHue) {
+    sphereAngle += 0.06f;
+    bgHue += 2.0f;
+    if (bgHue >= 360.0f) bgHue -= 360.0f;
+
+    int barH = h / 8;
+    if (barH < 24) barH = 24;
+    for (int y = 0; y < h; y += barH) {
+        COLORREF c = hsvToColorRef(fmodf(bgHue + static_cast<float>(y) * 0.25f, 360.0f), 0.55f, 1.0f);
+        HBRUSH hb = CreateSolidBrush(c);
+        RECT rc = { 0, y, w, y + barH };
+        FillRect(hdc, &rc, hb);
+        DeleteObject(hb);
+    }
+
+    int centerX = w / 2 + static_cast<int>(cosf(sphereAngle * 0.7f) * (w / 4));
+    int centerY = h / 2 + static_cast<int>(sinf(sphereAngle * 0.9f) * (h / 5));
+    float radius = 110.0f;
+
+    HPEN hPen = CreatePen(PS_SOLID, 1, RGB(40, 40, 40));
+    HBRUSH hDot = CreateSolidBrush(RGB(145, 145, 145));
+    HGDIOBJ oldPen = SelectObject(hdc, hPen);
+    HGDIOBJ oldBrush = SelectObject(hdc, hDot);
+
+    const int rings = 7;
+    const int ptsPerRing = 10;
+    for (int i = 0; i < rings; ++i) {
+        float phi = (3.14159265f * (i + 1)) / static_cast<float>(rings + 1);
+        float sinPhi = sinf(phi);
+        float cosPhi = cosf(phi);
+
+        for (int j = 0; j < ptsPerRing; ++j) {
+            float theta = sphereAngle + (2.0f * 3.14159265f * j) / static_cast<float>(ptsPerRing);
+            float x3 = sinPhi * cosf(theta);
+            float z3 = sinPhi * sinf(theta);
+            float y3 = cosPhi;
+
+            if (z3 > -0.25f) {
+                int px = centerX + static_cast<int>(x3 * radius);
+                int py = centerY + static_cast<int>(y3 * radius);
+                int dotR = 6 + static_cast<int>((z3 + 1.0f) * 3.0f);
+                Ellipse(hdc, px - dotR, py - dotR, px + dotR, py + dotR);
+            }
+        }
+    }
+
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+    DeleteObject(hDot);
+    DeleteObject(hPen);
+}
+
+// Khuc 10: Doi tong mau toan man hinh + keo soc doc nhe + nhieu thanh duoi
+void drawColorWashAndVerticalSmear(HDC hdc, int w, int h, float& washHue) {
+    static const float hues[] = { 205.0f, 275.0f, 25.0f, 52.0f, 130.0f };
+    washHue += 3.0f;
+    int idx = (static_cast<int>(washHue) / 25) % 5;
+
+    HBRUSH hTint = CreateSolidBrush(hsvToColorRef(hues[idx], 0.55f, 1.0f));
+    HGDIOBJ oldBrush = SelectObject(hdc, hTint);
+    PatBlt(hdc, 0, 0, w, h, PATINVERT);
+    SelectObject(hdc, oldBrush);
+    DeleteObject(hTint);
+
+    int colX = rand() % (w > 80 ? w - 80 : 1);
+    int colW = 28 + (rand() % 52);
+    BitBlt(hdc, colX, (rand() % 17) - 8, colW, h, hdc, colX, 0, SRCCOPY);
+
+    int barH = (h > 48) ? 36 : (h / 4);
+    if (barH > 4) {
+        BitBlt(hdc, (rand() % 29) - 14, h - barH, w, barH, hdc, 0, h - barH, SRCCOPY);
+    }
+}
+
+// Khuc 11: Luoi o vuong / vach mau tuong phan + cum hat cau chuyen dong
+void drawGridAndDotSphereScene(HDC hdc, int w, int h, float& angle, int& mode) {
+    angle += 0.075f;
+    if ((rand() % 16) == 0) {
+        mode = (mode + 1) % 3;
+    }
+
+    COLORREF primaryCol = RGB(0, 175, 65);
+    COLORREF secondaryCol = RGB(220, 25, 145);
+    if (mode == 1) {
+        primaryCol = RGB(220, 25, 145);
+        secondaryCol = RGB(0, 175, 65);
+    } else if (mode == 2) {
+        primaryCol = RGB(25, 110, 220);
+        secondaryCol = RGB(230, 180, 20);
+    }
+
+    HBRUSH hGridBrush = CreateSolidBrush(primaryCol);
+    RECT fullRc = { 0, 0, w, h };
+    FillRect(hdc, &fullRc, hGridBrush);
+    DeleteObject(hGridBrush);
+
+    int cell = 64;
+    HPEN hLinePen = CreatePen(PS_SOLID, 2, RGB(15, 25, 15));
+    HGDIOBJ oldPen = SelectObject(hdc, hLinePen);
+    for (int x = 0; x < w; x += cell) {
+        MoveToEx(hdc, x, 0, nullptr);
+        LineTo(hdc, x, h);
+    }
+    for (int y = 0; y < h; y += cell) {
+        MoveToEx(hdc, 0, y, nullptr);
+        LineTo(hdc, w, y);
+    }
+    SelectObject(hdc, oldPen);
+    DeleteObject(hLinePen);
+
+    HBRUSH hBandBrush = CreateSolidBrush(secondaryCol);
+    int bandY = (h / 3) + static_cast<int>(sinf(angle * 0.8f) * (h / 5));
+    RECT bandRc = { 0, bandY, w, bandY + 42 };
+    FillRect(hdc, &bandRc, hBandBrush);
+    DeleteObject(hBandBrush);
+
+    int cx = w / 2 + static_cast<int>(cosf(angle) * (w / 5));
+    int cy = h / 2 + static_cast<int>(sinf(angle * 1.2f) * (h / 5));
+    float rad = 95.0f;
+
+    HPEN hDotPen = CreatePen(PS_SOLID, 1, RGB(20, 20, 20));
+    HBRUSH hDotBrush = CreateSolidBrush(RGB(130, 130, 130));
+    oldPen = SelectObject(hdc, hDotPen);
+    HGDIOBJ oldBrush = SelectObject(hdc, hDotBrush);
+
+    for (int i = 0; i < 7; ++i) {
+        float phi = (3.14159265f * (i + 1)) / 8.0f;
+        for (int j = 0; j < 10; ++j) {
+            float theta = angle + (2.0f * 3.14159265f * j) / 10.0f;
+            float x3 = sinf(phi) * cosf(theta);
+            float z3 = sinf(phi) * sinf(theta);
+            float y3 = cosf(phi);
+            if (z3 > -0.2f) {
+                int px = cx + static_cast<int>(x3 * rad);
+                int py = cy + static_cast<int>(y3 * rad);
+                int rDot = 5 + static_cast<int>((z3 + 1.0f) * 3.0f);
+                Ellipse(hdc, px - rDot, py - rDot, px + rDot, py + rDot);
+            }
+        }
+    }
+
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+    DeleteObject(hDotBrush);
+    DeleteObject(hDotPen);
+}
+
+// Khuc 12: Keo vet ngang sang trai
+void drawLeftDriftSmearScene(HDC hdc, int w, int h) {
+    int leftW = (w > 180) ? 180 : (w / 2);
+    if (leftW > 12) {
+        BitBlt(hdc, -8, 0, leftW, h, hdc, 0, 0, SRCCOPY);
+    }
+
+    for (int i = 0; i < 4; ++i) {
+        int sy = rand() % (h > 36 ? h - 36 : 1);
+        int sh = 16 + (rand() % 22);
+        int shiftLeft = 10 + (rand() % 26);
+        int copyW = (w > 240) ? 240 : (w / 2);
+        if (copyW > 16) {
+            BitBlt(hdc, -shiftLeft, sy, copyW, sh, hdc, 0, sy, SRCCOPY);
+        }
+    }
+}
+
+// Khuc 13: Tia hoi tu / gap khuc doi xung + cum hat cau ben canh
+void drawChevronWarpAndSphereScene(HDC hdc, int w, int h, float& warpPhase) {
+    warpPhase += 0.08f;
+
+    int halfW = w / 2;
+    int stepY = 48;
+    for (int y = 0; y < h; y += stepY) {
+        int offset = static_cast<int>(fabsf(static_cast<float>(y - h / 2)) * 0.22f + sinf(warpPhase) * 14.0f);
+        if (halfW - offset > 12 && y + stepY <= h) {
+            BitBlt(hdc, offset, y, halfW - offset, stepY, hdc, 0, y, SRCCOPY);
+            BitBlt(hdc, halfW, y, halfW - offset, stepY, hdc, halfW + offset, y, SRCCOPY);
+        }
+    }
+
+    int cx = (w * 3) / 4;
+    int cy = h / 2 + static_cast<int>(sinf(warpPhase * 0.7f) * (h / 6));
+    float rad = 90.0f;
+
+    HPEN hPen = CreatePen(PS_SOLID, 1, RGB(35, 35, 35));
+    HBRUSH hBrush = CreateSolidBrush(RGB(140, 140, 140));
+    HGDIOBJ oldPen = SelectObject(hdc, hPen);
+    HGDIOBJ oldBrush = SelectObject(hdc, hBrush);
+
+    for (int i = 0; i < 7; ++i) {
+        float phi = (3.14159265f * (i + 1)) / 8.0f;
+        for (int j = 0; j < 9; ++j) {
+            float theta = warpPhase + (2.0f * 3.14159265f * j) / 9.0f;
+            float x3 = sinf(phi) * cosf(theta);
+            float z3 = sinf(phi) * sinf(theta);
+            float y3 = cosf(phi);
+            if (z3 > -0.15f) {
+                int px = cx + static_cast<int>(x3 * rad);
+                int py = cy + static_cast<int>(y3 * rad);
+                Ellipse(hdc, px - 5, py - 5, px + 5, py + 5);
+            }
+        }
+    }
+
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+    DeleteObject(hBrush);
+    DeleteObject(hPen);
+}
+
+// Khuc 14: Dao sac tuong phan + vet ngang duoi day
+void drawThermalShiftScene(HDC hdc, int w, int h, int& paletteIdx) {
+    if ((rand() % 14) == 0) {
+        paletteIdx = (paletteIdx + 1) % 4;
+    }
+
+    COLORREF colA = RGB(215, 130, 15);
+    COLORREF colB = RGB(135, 95, 225);
+    if (paletteIdx == 1) {
+        colA = RGB(220, 45, 55);
+        colB = RGB(240, 150, 20);
+    } else if (paletteIdx == 2) {
+        colA = RGB(35, 210, 140);
+        colB = RGB(205, 45, 195);
+    } else if (paletteIdx == 3) {
+        colA = RGB(65, 145, 235);
+        colB = RGB(235, 210, 45);
+    }
+
+    HBRUSH hBrushA = CreateSolidBrush(colA);
+    HGDIOBJ oldBrush = SelectObject(hdc, hBrushA);
+    PatBlt(hdc, 0, 0, w, h / 2, PATINVERT);
+    SelectObject(hdc, oldBrush);
+    DeleteObject(hBrushA);
+
+    HBRUSH hBrushB = CreateSolidBrush(colB);
+    oldBrush = SelectObject(hdc, hBrushB);
+    PatBlt(hdc, 0, h / 2, w, h - (h / 2), PATINVERT);
+    SelectObject(hdc, oldBrush);
+    DeleteObject(hBrushB);
+
+    int stripH = (h > 44) ? 32 : (h / 4);
+    if (stripH > 4) {
+        BitBlt(hdc, (rand() % 25) - 12, h - stripH, w, stripH, hdc, 0, h - stripH, SRCCOPY);
+    }
+}
+
+// Khuc 15: Uon song dai lon + keo dai ben trai + chen khoi mau o cuoi khuc
+void drawWaveTunnelAndIconRibbonScene(HDC hdc, int w, int h, float& phase, int& stepCount) {
+    phase += 0.16f;
+    ++stepCount;
+
+    int bandH = 72;
+    for (int y = 0; y < h; y += bandH) {
+        int waveX = static_cast<int>(sinf(phase + static_cast<float>(y) * 0.015f) * 12.0f);
+        if (y + bandH <= h) {
+            BitBlt(hdc, waveX, y, w, bandH, hdc, 0, y, SRCCOPY);
+        }
+    }
+
+    int ribbonW = (w > 200) ? 190 : (w / 3);
+    if (ribbonW > 24) {
+        int dy = 4 + (rand() % 6);
+        int dx = -4 + static_cast<int>(sinf(phase * 1.2f) * 5.0f);
+        int copyH = (h > 80) ? (h - 40) : (h / 2);
+        BitBlt(hdc, dx, dy, ribbonW, copyH, hdc, 0, 0, SRCCOPY);
+    }
+
+    if ((stepCount % 220) > 150) {
+        float hue = static_cast<float>(rand() % 360);
+        HBRUSH hBlk = CreateSolidBrush(hsvToColorRef(hue, 1.0f, 1.0f));
+        HPEN hPen = CreatePen(PS_SOLID, 2, RGB(15, 15, 15));
+        HGDIOBJ oldBr = SelectObject(hdc, hBlk);
+        HGDIOBJ oldPn = SelectObject(hdc, hPen);
+
+        int bx = rand() % (w > 180 ? w - 180 : 1);
+        int by = rand() % (h > 140 ? h - 140 : 1);
+        int bw = 70 + (rand() % 160);
+        int bh = 50 + (rand() % 120);
+        Rectangle(hdc, bx, by, bx + bw, by + bh);
+
+        SelectObject(hdc, oldPn);
+        SelectObject(hdc, oldBr);
+        DeleteObject(hPen);
+        DeleteObject(hBlk);
+    }
+}
+
+// Khuc 16: Vong dong tam + o luoi mau + soc song cheo nhe GDI
+void drawConcentricMosaicAndStripesScene(HDC hdc, int w, int h, float& phase, float& hue) {
+    phase += 0.14f;
+    hue += 4.5f;
+    if (hue >= 360.0f) hue -= 360.0f;
+
+    int cx = (w / 2) + static_cast<int>(cosf(phase * 0.7f) * (w * 0.25f));
+    int cy = (h / 2) + static_cast<int>(sinf(phase * 0.9f) * (h * 0.2f));
+    for (int r = 45; r <= 240; r += 65) {
+        float cHue = fmodf(hue + static_cast<float>(r) * 0.8f, 360.0f);
+        HPEN hPen = CreatePen(PS_SOLID, 10, hsvToColorRef(cHue, 0.95f, 1.0f));
+        HGDIOBJ oldPn = SelectObject(hdc, hPen);
+        HGDIOBJ oldBr = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
+        SelectObject(hdc, oldBr);
+        SelectObject(hdc, oldPn);
+        DeleteObject(hPen);
+    }
+
+    for (int k = 0; k < 2; ++k) {
+        int gx = rand() % (w > 140 ? w - 140 : 1);
+        int gy = rand() % (h > 140 ? h - 140 : 1);
+        int gw = 64 + (rand() % 72);
+        int gh = 64 + (rand() % 72);
+        HBRUSH hBr = CreateSolidBrush(hsvToColorRef(fmodf(hue + k * 110.0f, 360.0f), 0.85f, 1.0f));
+        HGDIOBJ oldBr = SelectObject(hdc, hBr);
+        PatBlt(hdc, gx, gy, gw, gh, PATINVERT);
+        SelectObject(hdc, oldBr);
+        DeleteObject(hBr);
+    }
+
+    int bandH = 88;
+    for (int y = 0; y < h; y += bandH) {
+        int shiftX = static_cast<int>(sinf(phase + static_cast<float>(y) * 0.012f) * 10.0f);
+        if (y + bandH <= h) {
+            BitBlt(hdc, shiftX, y, w, bandH, hdc, 0, y, SRCCOPY);
+        }
+    }
+}
+
+// Khuc 17: Keo vet cheo/bac thang + nhieu diem mau
+void drawFilamentWaveAndDiagonalTrailScene(HDC hdc, int w, int h, float& phase, float& hue) {
+    phase += 0.22f;
+    hue += 5.0f;
+    if (hue >= 360.0f) hue -= 360.0f;
+
+    for (int i = 0; i < 3; ++i) {
+        int rx = rand() % (w > 220 ? w - 220 : 1);
+        int ry = rand() % (h > 160 ? h - 160 : 1);
+        int rw = 70 + (rand() % 130);
+        int rh = 24 + (rand() % 44);
+        BitBlt(hdc, rx + 12, ry + 10, rw, rh, hdc, rx, ry, SRCCOPY);
+    }
+
+    for (int p = 0; p < 32; ++p) {
+        int px = rand() % w;
+        int py = rand() % h;
+        COLORREF pCol = hsvToColorRef(fmodf(hue + p * 17.0f, 360.0f), 0.95f, 1.0f);
+        SetPixel(hdc, px, py, pCol);
+    }
+}
+
+// Khuc 18: Nhieu diem mau + mang o doi sac lan dan
+void drawColorNoiseAndTileShiftScene(HDC hdc, int w, int h, float& hue) {
+    hue += 6.0f;
+    if (hue >= 360.0f) hue -= 360.0f;
+
+    for (int k = 0; k < 3; ++k) {
+        int bx = rand() % (w > 160 ? w - 160 : 1);
+        int by = rand() % (h > 140 ? h - 140 : 1);
+        int bw = 60 + (rand() % 120);
+        int bh = 45 + (rand() % 95);
+        HBRUSH hBr = CreateSolidBrush(hsvToColorRef(fmodf(hue + k * 95.0f, 360.0f), 0.8f, 1.0f));
+        HGDIOBJ oldBr = SelectObject(hdc, hBr);
+        PatBlt(hdc, bx, by, bw, bh, PATINVERT);
+        SelectObject(hdc, oldBr);
+        DeleteObject(hBr);
+    }
+
+    for (int n = 0; n < 45; ++n) {
+        int px = rand() % w;
+        int py = rand() % h;
+        COLORREF col = hsvToColorRef(fmodf(hue + n * 19.0f, 360.0f), 1.0f, 1.0f);
+        SetPixel(hdc, px, py, col);
+    }
+}
+
+// Khuc 19: Mang quat Pie lon + vong gon cham mau quanh man hinh
+void drawPieSectorAndRainbowRippleScene(HDC hdc, int w, int h, float& phase, float& hue) {
+    phase += 0.24f;
+    hue += 6.5f;
+    if (hue >= 360.0f) hue -= 360.0f;
+
+    for (int i = 0; i < 2; ++i) {
+        int rx = 110 + (rand() % (w > 260 ? w - 260 : 120));
+        int ry = 90 + (rand() % (h > 220 ? h - 220 : 100));
+        int rad = 110 + (rand() % 150);
+
+        COLORREF col = ((i + static_cast<int>(phase * 3.0f)) % 3 == 0)
+            ? RGB(12, 12, 12)
+            : hsvToColorRef(fmodf(hue + i * 135.0f, 360.0f), 1.0f, 1.0f);
+
+        HBRUSH hBr = CreateSolidBrush(col);
+        HPEN hPn = CreatePen(PS_SOLID, 2, RGB(25, 25, 25));
+        HGDIOBJ oldBr = SelectObject(hdc, hBr);
+        HGDIOBJ oldPn = SelectObject(hdc, hPn);
+
+        float a1 = phase + i * 1.4f;
+        float a2 = a1 + 1.1f + (rand() % 15) * 0.1f;
+        int nx1 = rx + static_cast<int>(cosf(a1) * rad);
+        int ny1 = ry + static_cast<int>(sinf(a1) * rad);
+        int nx2 = rx + static_cast<int>(cosf(a2) * rad);
+        int ny2 = ry + static_cast<int>(sinf(a2) * rad);
+
+        Pie(hdc, rx - rad, ry - rad, rx + rad, ry + rad, nx1, ny1, nx2, ny2);
+
+        SelectObject(hdc, oldPn);
+        SelectObject(hdc, oldBr);
+        DeleteObject(hPn);
+        DeleteObject(hBr);
+    }
+
+    int cx = w / 2;
+    int cy = h / 2;
+    int maxR = (w < h ? w : h) / 2;
+    for (int ring = 1; ring <= 4; ++ring) {
+        int r = ((ring * 95) + static_cast<int>(phase * 35.0f)) % (maxR > 120 ? maxR : 160);
+        if (r < 30) r += 30;
+        for (int s = 0; s < 14; ++s) {
+            float ang = (2.0f * 3.14159265f * s) / 14.0f + phase * 0.25f;
+            int px = cx + static_cast<int>(cosf(ang) * r);
+            int py = cy + static_cast<int>(sinf(ang) * r);
+            COLORREF pCol = hsvToColorRef(fmodf(hue + s * 26.0f + ring * 40.0f, 360.0f), 1.0f, 1.0f);
+            SetPixel(hdc, px, py, pCol);
+            if (px + 1 < w) SetPixel(hdc, px + 1, py, pCol);
+        }
+    }
+}
+
+// Doi cong thuc Bytebeat theo tung phan doan 30 giay (19 khuc)
+inline BYTE bytebeatByScene(unsigned int t, int scene) {
+    switch (scene % NUM_EFFECTS) {
+        case 0:
+            return static_cast<BYTE>((t * ((t >> 10 | t >> 8) & 63 & t >> 4)) & 0xFF);
+        case 1:
+            return static_cast<BYTE>(((t * (t >> 8 | t >> 9) & 46 & t >> 8)) ^ (t & t >> 13 | t >> 6));
+        case 2:
+            return static_cast<BYTE>(((t >> 6 | t | t >> (t >> 16)) * 10 + ((t >> 11) & 7)) & 0xFF);
+        case 3:
+            return static_cast<BYTE>((t * ((t >> 5 | t >> 8)) | (t >> 7)) & 0xFF);
+        case 4:
+            return static_cast<BYTE>(((t * (t >> 7 | t >> 9) & 55) + (t >> 4 & 15)) & 0xFF);
+        case 5:
+            return static_cast<BYTE>(((t * (t >> 9 | t >> 13)) & 15) * 16 ^ (t >> 4));
+        case 6:
+            return static_cast<BYTE>(((t * (t >> 6 | t >> 11)) & 31) * 8 ^ (t >> 3));
+        case 7:
+            return static_cast<BYTE>(((t >> 5) * ((t >> 9) & 7) + (t >> 2)) & 0xFF);
+        case 8:
+            return static_cast<BYTE>(((t * ((t >> 7 | t >> 12) & 23)) ^ (t >> 5)) & 0xFF);
+        case 9:
+            return static_cast<BYTE>(((t >> 4) * ((t >> 8 | t >> 11) & 15) + (t >> 3)) & 0xFF);
+        case 10:
+            return static_cast<BYTE>(((t * ((t >> 6 | t >> 10) & 29)) ^ ((t >> 7) & 31)) & 0xFF);
+        case 11:
+            return static_cast<BYTE>((((t >> 5) | (t >> 9)) * ((t >> 3) & 15)) & 0xFF);
+        case 12:
+            return static_cast<BYTE>(((t * ((t >> 8 | t >> 12) & 19)) + ((t >> 6) & 15)) & 0xFF);
+        case 13:
+            return static_cast<BYTE>((((t >> 4) ^ (t >> 8)) * ((t >> 10) & 7) + (t >> 2)) & 0xFF);
+        case 14:
+            return static_cast<BYTE>(((t * ((t >> 7 | t >> 13) & 37)) ^ ((t >> 4) & 15)) & 0xFF);
+        case 15:
+            return static_cast<BYTE>(((t * ((t >> 6 | t >> 12) & 43)) ^ ((t >> 3) & 31)) & 0xFF);
+        case 16:
+            return static_cast<BYTE>(((t * ((t >> 5 | t >> 11) & 47)) ^ (t >> 6)) & 0xFF);
+        case 17:
+            return static_cast<BYTE>(((t * ((t >> 7 | t >> 10) & 53)) ^ ((t >> 5) & 15)) & 0xFF);
+        default:
+            return static_cast<BYTE>(((t * ((t >> 6 | t >> 11) & 59)) ^ ((t >> 4) & 23)) & 0xFF);
+    }
+}
+
+DWORD WINAPI AudioThread(LPVOID) {
+    WAVEFORMATEX wfx = {};
+    wfx.wFormatTag = WAVE_FORMAT_PCM;
+    wfx.nChannels = 1;
+    wfx.nSamplesPerSec = SAMPLE_RATE;
+    wfx.wBitsPerSample = 8;
+    wfx.nBlockAlign = wfx.nChannels * (wfx.wBitsPerSample / 8);
+    wfx.nAvgBytesPerSec = SAMPLE_RATE * wfx.nBlockAlign;
+
+    HWAVEOUT hWaveOut = nullptr;
+    if (waveOutOpen(&hWaveOut, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
+        g_running = false;
+        return 1;
+    }
+
+    BYTE buffers[NUM_BUFFERS][BUFFER_SAMPLES];
+    WAVEHDR headers[NUM_BUFFERS] = {};
+    unsigned int t = 0;
+
+    for (int i = 0; i < NUM_BUFFERS; ++i) {
+        int scene = g_effectIndex.load();
+        for (DWORD s = 0; s < BUFFER_SAMPLES; ++s) {
+            buffers[i][s] = bytebeatByScene(t++, scene);
+        }
+        headers[i].lpData = reinterpret_cast<LPSTR>(buffers[i]);
+        headers[i].dwBufferLength = BUFFER_SAMPLES;
+        waveOutPrepareHeader(hWaveOut, &headers[i], sizeof(WAVEHDR));
+        waveOutWrite(hWaveOut, &headers[i], sizeof(WAVEHDR));
+    }
+
+    int currentBuf = 0;
+    while (g_running) {
+        WAVEHDR* hdr = &headers[currentBuf];
+        while (!(hdr->dwFlags & WHDR_DONE) && g_running) {
+            Sleep(5);
+        }
+        if (!g_running) break;
+
+        int scene = g_effectIndex.load();
+        for (DWORD s = 0; s < BUFFER_SAMPLES; ++s) {
+            buffers[currentBuf][s] = bytebeatByScene(t++, scene);
+        }
+        waveOutWrite(hWaveOut, hdr, sizeof(WAVEHDR));
+        currentBuf = (currentBuf + 1) % NUM_BUFFERS;
+    }
+
+    waveOutReset(hWaveOut);
+    for (int i = 0; i < NUM_BUFFERS; ++i) {
+        waveOutUnprepareHeader(hWaveOut, &headers[i], sizeof(WAVEHDR));
+    }
+    waveOutClose(hWaveOut);
+    return 0;
+}
+
+// Cua so "mvcqwerty.exe": bam X hoac Abort/Retry/Ignore deu KHONG dong cua so (tru khi giu ESC 1s)
+LRESULT CALLBACK StickyDialogWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_CREATE: {
+            HINSTANCE hInst = GetModuleHandleA(nullptr);
+            CreateWindowExA(
+                0,
+                "BUTTON",
+                "Abort",
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                28, 72, 92, 28,
+                hwnd,
+                reinterpret_cast<HMENU>(ID_BTN_ABORT),
+                hInst,
+                nullptr
+            );
+
+            CreateWindowExA(
+                0,
+                "BUTTON",
+                "Retry",
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                138, 72, 92, 28,
+                hwnd,
+                reinterpret_cast<HMENU>(ID_BTN_RETRY),
+                hInst,
+                nullptr
+            );
+
+            CreateWindowExA(
+                0,
+                "BUTTON",
+                "Ignore",
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                248, 72, 92, 28,
+                hwnd,
+                reinterpret_cast<HMENU>(ID_BTN_IGNORE),
+                hInst,
+                nullptr
+            );
+            return 0;
+        }
+        case WM_COMMAND: {
+            int id = LOWORD(wParam);
+            if (id == ID_BTN_ABORT || id == ID_BTN_RETRY || id == ID_BTN_IGNORE) {
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE: {
+            return 0;
+        }
+        case WM_DESTROY: {
+            PostQuitMessage(0);
+            return 0;
+        }
+    }
+    return DefWindowProcA(hwnd, msg, wParam, lParam);
+}
+
+// Tao va hien thi cua so "mvcqwerty.exe" (khong dong khi bam X)
+HWND createStickyDialogWindow(HINSTANCE hInstance) {
+    const char* kClassName = "MvcQwertyStickyDialogClass";
+
+    WNDCLASSEXA wc = {};
+    wc.cbSize = sizeof(WNDCLASSEXA);
+    wc.lpfnWndProc = StickyDialogWndProc;
+    wc.hInstance = hInstance;
+    wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.lpszClassName = kClassName;
+    RegisterClassExA(&wc);
+
+    int sw = GetSystemMetrics(SM_CXSCREEN);
+    int sh = GetSystemMetrics(SM_CYSCREEN);
+    int winW = 374;
+    int winH = 152;
+    int winX = (sw > winW) ? ((sw - winW) / 2) : 40;
+    int winY = (sh > winH) ? ((sh - winH) / 2) : 40;
+
+    HWND hwnd = CreateWindowExA(
+        WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
+        kClassName,
+        kAppTitle,
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        winX, winY, winW, winH,
+        nullptr,
+        nullptr,
+        hInstance,
+        nullptr
+    );
+
+    if (hwnd) {
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+    }
+    return hwnd;
+}
+
+// Xu ly message cua cua so ma khong chan vong lap
+void pumpDialogMessages(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    MSG msg = {};
+    while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) {
+            break;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+}
+
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
+    int choice = MessageBoxA(
+        nullptr,
+        "Are you sure is safety",
+        "Are you sure is safety",
+        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2
+    );
+
+    if (choice != IDYES) {
+        return 0;
+    }
+
+    int errChoice = MessageBoxA(
+        nullptr,
+        "Cannot receive or access 'gdi32.dll'.\n"
+        "The system failed to receive 'gdi32.dll' properly.\n\n"
+        "Click OK to continue.",
+        "gdi32.dll - Error",
+        MB_OK | MB_ICONERROR
+    );
+
+    DWORD escHoldStart = 0;
+    HWND hStickyDlg = nullptr;
+
+    if (errChoice == IDOK) {
+        hStickyDlg = createStickyDialogWindow(hInstance);
+    }
+
+    // Cho 0.35 giay (350ms) ke tu khi cua so hien len, cua so khong dong, van kiem tra giu ESC 1s
+    DWORD dialogShownTick = GetTickCount();
+    while (g_running && (GetTickCount() - dialogShownTick) < PRE_EFFECT_DELAY_MS) {
+        pumpDialogMessages(hStickyDlg);
+        if (updateEscHoldExit(escHoldStart)) {
+            break;
+        }
+        Sleep(10);
+    }
+
+    if (!g_running) {
+        if (hStickyDlg && IsWindow(hStickyDlg)) {
+            DestroyWindow(hStickyDlg);
+        }
+        InvalidateRect(nullptr, nullptr, TRUE);
+        return 0;
+    }
+
+    srand(static_cast<unsigned int>(time(nullptr)));
+
+    int w = GetSystemMetrics(SM_CXSCREEN);
+    int h = GetSystemMetrics(SM_CYSCREEN);
+
+    HCURSOR hCursor = LoadCursor(nullptr, IDC_ARROW);
+
+    HICON icons[] = {
+        LoadIcon(nullptr, IDI_ERROR),
+        LoadIcon(nullptr, IDI_WARNING),
+        LoadIcon(nullptr, IDI_INFORMATION),
+        LoadIcon(nullptr, IDI_QUESTION),
+        LoadIcon(nullptr, IDI_APPLICATION)
+    };
+    constexpr int numIcons = sizeof(icons) / sizeof(icons[0]);
+
+    const char* texts[] = {
+        "No way Out!",
+        "R.I.P PC",
+        "You do it",
+        "Only Virus",
+        "SYSTEM ERROR"
+    };
+    constexpr int numTexts = sizeof(texts) / sizeof(texts[0]);
+
+    HFONT hBigFont = CreateFontA(
+        34, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        DEFAULT_QUALITY, DEFAULT_PITCH | FF_SWISS, "Arial"
+    );
+
+    BouncingBall balls2[2];
+    balls2[0] = { static_cast<float>(w) * 0.3f, static_cast<float>(h) * 0.35f, 10.5f, 8.5f, 36, 0.0f };
+    balls2[1] = { static_cast<float>(w) * 0.7f, static_cast<float>(h) * 0.65f, -9.5f, 11.0f, 36, 180.0f };
+
+    BouncingBall ball5 = { static_cast<float>(w / 2), static_cast<float>(h / 2), 11.0f, 9.0f, 42, 0.0f };
+
+    float cubeAx = 0.4f, cubeAy = 0.6f, cubeAz = 0.2f;
+    float polyRotAngle = 0.0f;
+    float wavePhase = 0.0f;
+    float sphereAngle = 0.0f;
+    float bgHue = 0.0f;
+    float washHue = 0.0f;
+    float gridAngle = 0.0f;
+    int gridMode = 0;
+    float warpPhase = 0.0f;
+    int paletteIdx = 0;
+    float vid1Phase = 0.0f;
+    int vid1Step = 0;
+    float vid2Phase = 0.0f;
+    float vid2Hue = 0.0f;
+    float vid3Phase = 0.0f;
+    float vid3Hue = 0.0f;
+    float vid4Hue = 0.0f;
+    float vid5Phase = 0.0f;
+    float vid5Hue = 0.0f;
+    float vid6Phase = 0.0f;
+    float vid6Hue = 0.0f;
+    float globalWavePhase = 0.0f;
+    int frameTick = 0;
+
+    HANDLE hAudio = CreateThread(nullptr, 0, AudioThread, nullptr, 0, nullptr);
+    DWORD startTick = GetTickCount();
+    int lastScene = -1;
+
+    while (g_running) {
+        pumpDialogMessages(hStickyDlg);
+
+        if (updateEscHoldExit(escHoldStart)) {
+            break;
+        }
+
+        DWORD elapsed = GetTickCount() - startTick;
+        int scene = static_cast<int>(elapsed / SCENE_DURATION_MS);
+
+        if (scene >= NUM_EFFECTS) {
+            g_running = false;
+            break;
+        }
+
+        g_effectIndex.store(scene);
+
+        if (scene != lastScene) {
+            lastScene = scene;
+            InvalidateRect(nullptr, nullptr, TRUE);
+        }
+
+        HDC hdc = GetDC(nullptr);
+        if (hdc) {
+            switch (scene) {
+                case 0: {
+                    for (int p = 0; p < 3; ++p) {
+                        int nPts = 3 + (rand() % 3);
+                        POINT pts[5];
+                        for (int k = 0; k < nPts; ++k) {
+                            pts[k].x = rand() % w;
+                            pts[k].y = rand() % h;
+                        }
+
+                        float hue = static_cast<float>((rand() % 90) - 20);
+                        HBRUSH hBrush = CreateSolidBrush(hsvToColorRef(hue, 1.0f, 1.0f));
+                        HGDIOBJ oldBrush = SelectObject(hdc, hBrush);
+                        HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(NULL_PEN));
+                        Polygon(hdc, pts, nPts);
+                        SelectObject(hdc, oldPen);
+                        SelectObject(hdc, oldBrush);
+                        DeleteObject(hBrush);
+                    }
+                    break;
+                }
+                case 1: {
+                    float angle = 0.025f;
+                    float cosA = cosf(angle), sinA = sinf(angle);
+                    float scale = 0.985f;
+                    float cx = static_cast<float>(w) * 0.5f;
+                    float cy = static_cast<float>(h) * 0.5f;
+
+                    POINT dstPts[3];
+                    dstPts[0].x = static_cast<LONG>(cx + ((-cx) * scale) * cosA - ((-cy) * scale) * sinA);
+                    dstPts[0].y = static_cast<LONG>(cy + ((-cx) * scale) * sinA + ((-cy) * scale) * cosA);
+                    dstPts[1].x = static_cast<LONG>(cx + ((cx) * scale) * cosA - ((-cy) * scale) * sinA);
+                    dstPts[1].y = static_cast<LONG>(cy + ((cx) * scale) * sinA + ((-cy) * scale) * cosA);
+                    dstPts[2].x = static_cast<LONG>(cx + ((-cx) * scale) * cosA - ((cy) * scale) * sinA);
+                    dstPts[2].y = static_cast<LONG>(cy + ((-cx) * scale) * sinA + ((cy) * scale) * cosA);
+
+                    PlgBlt(hdc, dstPts, hdc, 0, 0, w, h, nullptr, 0, 0);
+                    updateAndDrawBall(hdc, balls2[0], w, h, 5.0f);
+                    updateAndDrawBall(hdc, balls2[1], w, h, -5.0f);
+                    break;
+                }
+                case 2: {
+                    drawBlockSmearEffect(hdc, w, h);
+                    break;
+                }
+                case 3: {
+                    int dx = (rand() % 13) - 6;
+                    BitBlt(hdc, dx, 0, w, h, hdc, 0, 0, SRCCOPY);
+                    if ((rand() % 20) == 0) {
+                        BitBlt(hdc, 0, 0, w, h, hdc, 0, 0, NOTSRCCOPY);
+                    }
+                    for (int n = 0; n < 24; ++n) {
+                        SetPixel(hdc, rand() % w, rand() % h, (rand() % 2) ? RGB(110, 110, 110) : RGB(190, 190, 190));
+                    }
+                    cubeAx += 0.045f;
+                    cubeAy += 0.065f;
+                    cubeAz += 0.03f;
+                    drawRedWireframeCube(hdc, static_cast<int>(w * 0.85f), static_cast<int>(h * 0.22f), 75.0f, cubeAx, cubeAy, cubeAz);
+                    break;
+                }
+                case 4: {
+                    int smearX = static_cast<int>(ball5.vx * 0.45f);
+                    int smearY = static_cast<int>(ball5.vy * 0.45f);
+                    BitBlt(hdc, smearX, smearY, w, h, hdc, 0, 0, SRCCOPY);
+                    updateAndDrawBall(hdc, ball5, w, h, 6.0f);
+                    break;
+                }
+                case 5: {
+                    int pullX = (rand() % 19) - 9;
+                    int pullY = (rand() % 13) - 6;
+                    BitBlt(hdc, pullX, pullY, w, h, hdc, 0, 0, SRCCOPY);
+
+                    for (int k = 0; k < 3; ++k) {
+                        int bx = rand() % w;
+                        int by = rand() % h;
+                        int bw = (rand() % (w / 3)) + 40;
+                        int bh = (rand() % 40) + 8;
+                        HBRUSH hBrush = CreateSolidBrush(RGB((rand() % 2) * 255, (rand() % 2) * 255, (rand() % 2) * 255));
+                        HGDIOBJ oldBrush = SelectObject(hdc, hBrush);
+                        PatBlt(hdc, bx, by, bw, bh, PATINVERT);
+                        SelectObject(hdc, oldBrush);
+                        DeleteObject(hBrush);
+                    }
+
+                    HGDIOBJ oldFont = SelectObject(hdc, hBigFont);
+                    SetBkMode(hdc, TRANSPARENT);
+                    SetTextColor(hdc, RGB((rand() % 2) * 255, (rand() % 2) * 255, (rand() % 2) * 255));
+                    const char* msg = texts[rand() % numTexts];
+                    TextOutA(hdc, rand() % (w > 180 ? w - 180 : 1), rand() % (h > 50 ? h - 50 : 1),
+                             msg, static_cast<int>(strlen(msg)));
+                    SelectObject(hdc, oldFont);
+
+                    for (int j = 0; j < 2; ++j) {
+                        DrawIcon(hdc, rand() % w, rand() % h, icons[rand() % numIcons]);
+                    }
+                    break;
+                }
+                case 6: {
+                    drawConcentricPolygonsScene(hdc, w, h, polyRotAngle);
+                    break;
+                }
+                case 7: {
+                    drawWaveBandsScene(hdc, w, h, wavePhase);
+                    break;
+                }
+                case 8: {
+                    drawSphereClusterScene(hdc, w, h, sphereAngle, bgHue);
+                    break;
+                }
+                case 9: {
+                    drawColorWashAndVerticalSmear(hdc, w, h, washHue);
+                    break;
+                }
+                case 10: {
+                    drawGridAndDotSphereScene(hdc, w, h, gridAngle, gridMode);
+                    break;
+                }
+                case 11: {
+                    drawLeftDriftSmearScene(hdc, w, h);
+                    break;
+                }
+                case 12: {
+                    drawChevronWarpAndSphereScene(hdc, w, h, warpPhase);
+                    break;
+                }
+                case 13: {
+                    drawThermalShiftScene(hdc, w, h, paletteIdx);
+                    break;
+                }
+                case 14: {
+                    drawWaveTunnelAndIconRibbonScene(hdc, w, h, vid1Phase, vid1Step);
+                    break;
+                }
+                case 15: {
+                    drawConcentricMosaicAndStripesScene(hdc, w, h, vid2Phase, vid2Hue);
+                    break;
+                }
+                case 16: {
+                    drawFilamentWaveAndDiagonalTrailScene(hdc, w, h, vid3Phase, vid3Hue);
+                    break;
+                }
+                case 17: {
+                    drawColorNoiseAndTileShiftScene(hdc, w, h, vid4Hue);
+                    break;
+                }
+                case 18: {
+                    drawPieSectorAndRainbowRippleScene(hdc, w, h, vid6Phase, vid6Hue);
+                    break;
+                }
+            }
+
+            drawGlobalWaveAndCursorEffect(hdc, hCursor, w, h, globalWavePhase, frameTick);
+            ReleaseDC(nullptr, hdc);
+        }
+
+        Sleep(45);
+    }
+
+    if (hStickyDlg && IsWindow(hStickyDlg)) {
+        DestroyWindow(hStickyDlg);
+    }
+    if (hBigFont) {
+        DeleteObject(hBigFont);
+    }
+    if (hAudio) {
+        WaitForSingleObject(hAudio, 2000);
+        CloseHandle(hAudio);
+    }
+
+    InvalidateRect(nullptr, nullptr, TRUE);
+    return 0;
+}
