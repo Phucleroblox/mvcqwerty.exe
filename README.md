@@ -1,9 +1,8 @@
 Mvcqwerty.exe
 made by Phucleroblox new malware using C++
 FLASHING LIGHTS & LOUD AUDIO / NOISE WARNING: This project includes rapid flashing visuals and harsh bytebeat audio/noise. Lower your volume and take care before running.
-
 Releases & Roadmap (v1 to v2, v2.5, v3 & Android Coming Soon)
-v1 — Initial prototype build with foundational GDI visual experiments and early bytebeat output.
+                                                                                                                                                                                                                             v1 — Initial prototype build with foundational GDI visual experiments and early bytebeat output.
 
 v1.5 — Expanded scene variety, screen warping/smearing routines, and updated audio switching.
 
