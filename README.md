@@ -1,12 +1,4 @@
-```text
-                           _                        _         
-                          | |                      | |        
- _ __ ___   _____  __ __ _| |__   _____ _ __| |_ _   _ 
-| '_ ` _ \ \ / / __|/ _` | '_ \ / _ \ '__| __| | | |
-| | | | | \ V / (__| (_| | | | |  __/ |  | |_| |_| |
-|_| |_| |_|\_/ \___|\__, |_| |_|\___|_|   \__|\__, |
-                       | |                       __/ |
-                       |_|                      |___/
+Mvcqwerty.exe
 made by Phucleroblox new malware using C++
 FLASHING LIGHTS & LOUD AUDIO / NOISE WARNING: This project includes rapid flashing visuals and harsh bytebeat audio/noise. Lower your volume and take care before running.
 
