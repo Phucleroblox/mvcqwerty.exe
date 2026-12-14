@@ -11,7 +11,7 @@
 - **`v1`** — Initial prototype build with foundational GDI visual experiments and early bytebeat output.
 - **`v1.5`** — Expanded scene variety, screen warping/smearing routines, and updated audio switching.
 - **`v2`** — Current build with multi-stage visual transitions, richer color/shape effects, and expanded bytebeat segments.
-- **`v2.5`** — *Coming soon.*
+- **`v2.5`** — Expanded multi-scene GDI effects (56 stages), refined cursor/wave routines, and updated bytebeat formulas.
 - **`v3`** — *Coming soon.*
 - **`Android`** — *Coming soon.*
 
